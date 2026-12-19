@@ -72,6 +72,34 @@ test('a notification left submitting across restart is bounded by the retry limi
   const reopened=f.create(state);f.advance(600000);reopened.observe(f.fail(4));await settle();assert.equal(f.calls.length,0);assert.equal(reopened.snapshot().outbox[0].status,'failed');
 });
 
+test('official page showing login is classified even when the cached bridge still looks healthy',()=>{
+  const now=Date.now(),base={config:{running:true,autoReplyEnabled:true,autoDeliveryEnabled:true},bridgeAvailable:true,diagnostics:{chat:{ready:true,checkedAt:now}},pages:{},now};
+  assert.equal(connectionSample(base).healthy,true);
+  const chatLogin=connectionSample({...base,pages:{chat:{login:true,checkedAt:now}}});
+  assert.equal(chatLogin.healthy,false);assert.equal(chatLogin.reason,'login');assert.equal(chatLogin.scope,'chat');
+  const orderLogin=connectionSample({...base,pages:{orders:{login:true,checkedAt:now}}});
+  assert.equal(orderLogin.reason,'login');assert.equal(orderLogin.scope,'orders');
+  // A login page on the order tab must be ignored when neither shipping nor refund is enabled.
+  const deliveryOff=connectionSample({...base,config:{running:true,autoReplyEnabled:true,autoDeliveryEnabled:false,autoRefundEnabled:false},pages:{orders:{login:true,checkedAt:now}}});
+  assert.equal(deliveryOff.healthy,true);
+  // Verification on the chat page is surfaced when there is no login page.
+  const verification=connectionSample({...base,pages:{chat:{verification:true,checkedAt:now}}});
+  assert.equal(verification.reason,'verification');
+  // Login outranks verification when both pages need the merchant.
+  assert.equal(connectionSample({...base,pages:{chat:{verification:true},orders:{login:true}}}).reason,'login');
+});
+
+test('a sustained page login reaches both the desktop popup and the remote push',async()=>{
+  const f=fixture(),notices=[];f.monitor.desktop=notice=>notices.push(notice);
+  const now=Date.now(),sample=()=>connectionSample({config:{running:true,autoReplyEnabled:true},bridgeAvailable:true,diagnostics:{chat:{ready:true,checkedAt:now}},pages:{chat:{login:true,checkedAt:now}},now:f.monitor.now?.()||now});
+  for(let i=0;i<5;i++){f.monitor.observe({...sample(),failures:[{source:'page-login',id:String(Math.floor((now+i*15000)/15000))}]});if(i<4)f.advance(15000);}
+  await settle();
+  assert.equal(f.monitor.state.incident.reason,'login');
+  assert.equal(notices.filter(Boolean).length,1);
+  assert.equal(f.calls.length,1);
+  assert.match(f.calls[0].content,/商家登录状态失效/);
+});
+
 test('a failed refund identity lookup is monitored even when delivery is disabled',()=>{
   const now=Date.now();const sample=connectionSample({now,config:{running:true,autoRefundEnabled:true,autoDeliveryEnabled:false},bridgeAvailable:true,diagnostics:{chat:{ready:true,checkedAt:now}},capabilities:{orders:{ready:false,failures:3,checkedAt:now,reason:'订单查询连接中断'}}});
   assert.equal(sample.healthy,false);assert.equal(sample.reason,'orders');
