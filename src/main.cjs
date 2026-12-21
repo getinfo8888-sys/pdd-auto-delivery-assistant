@@ -582,6 +582,10 @@ async function transport(job) {
       }
     }
     if (!ownFollowup && (!check.pending || check.message?.messageId !== job.messageId)) {
+      if (check.pending && check.message && engine.snapshot().config.running && nonce===runNonce
+        && engine.retargetPendingKeywordReply(job.id,check.message)) {
+        return {status:'deferred',reason:'买家追加咨询，已保留关键词答复，等待核验最新待回复消息'};
+      }
       if (check.pending && check.message && engine.snapshot().config.running && nonce===runNonce) engine.recoverUnrepliedMessage(check.message);
       return {status:'skipped',reason:'会话已有回复或出现新消息，已取消旧答复'};
     }

@@ -224,6 +224,22 @@ async function run({ app, window, tray, trayMenu, engine, dataDir, maintainPendi
   assert.ok(engine.snapshot().logs.some(row=>row.jobId===withdrawnReply.id&&row.code==='official_pending_fallback_queued'));
   await maintainPendingReplies(true);
   assert.equal(platform.data.actions.filter(row=>row.jobId===withdrawnReply.id).length,1);
+  // Both live follow-ups and a follow-up first discovered by official preflight
+  // must keep the pending keyword answer, with no fallback platform write.
+  engine.updateConfig({...engine.snapshot().config,greetingEnabled:false,replyDelaySeconds:1});
+  for (const preflightOnly of [false,true]) {
+    const buyerId='keyword-followup-'+preflightOnly,source={shopId:platform.data.shopId,buyerId,messageId:buyerId+'-request',text:'试玩',direction:'incoming',pending:true,sentAt:Date.now()};
+    const keyword=engine.ingestMessage(source);
+    const latest={...source,messageId:buyerId+'-latest',text:'我需要怎么操作？',sentAt:source.sentAt+1};
+    platform.data.unreplied.push(latest);
+    if(!preflightOnly)assert.equal(engine.ingestMessage(latest).id,keyword.id);
+    await until(()=>engine.snapshot().jobs.find(row=>row.id===keyword.id)?.status==='sent','keyword request survives unmatched follow-up '+preflightOnly);
+    const sent=engine.snapshot().jobs.find(row=>row.id===keyword.id);
+    assert.equal(sent.messageId,latest.messageId);assert.equal(sent.replyRuleId,keyword.replyRuleId);assert.equal(sent.content,keyword.content);
+    assert.equal(platform.data.actions.filter(row=>row.action==='send'&&row.jobId===keyword.id).length,1);
+    assert.ok(!engine.snapshot().jobs.some(row=>row.buyerId===buyerId&&row.strategy==='fallback'&&row.status==='sent'));
+    assert.ok(engine.snapshot().logs.some(row=>row.jobId===keyword.id&&row.code==='keyword_followup_retained'));
+  }
   const phoneNotices=[];platform.sendPhoneAlert=async(message,event)=>{phoneNotices.push({message,event});return {accepted:true,receiptId:'fixture-phone-receipt'};};
   // Simulate an offline incident with a fake clock, never touching the actual network.
   const realNow=phoneAlerts.monitor.now;let alertClock=Date.now();phoneAlerts.monitor.now=()=>alertClock;

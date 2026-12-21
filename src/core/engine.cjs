@@ -320,6 +320,7 @@ function validateState(value) {
     if(job.wireContentSha256!==undefined && (typeof job.wireContent!=='string' || job.wireContentSha256!==createHash('sha256').update(job.wireContent).digest('hex')))throw new TypeError('答复发送正文校验已损坏');
     if (job.sourceSentAt !== undefined && job.sourceSentAt !== null && (!Number.isFinite(job.sourceSentAt) || job.sourceSentAt <= 0)) throw new TypeError('答复来源时间已损坏');
     if (job.sourceText !== undefined && (job.type !== 'reply' || typeof job.sourceText !== 'string' || job.sourceText.length > 100000)) throw new TypeError('答复来源正文已损坏');
+    if (job.replyMatchSourceText !== undefined && (job.type !== 'reply' || typeof job.replyMatchSourceText !== 'string' || job.replyMatchSourceText.length > 100000)) throw new TypeError('关键词答复来源正文已损坏');
     if (job.settingsRefreshPending !== undefined && typeof job.settingsRefreshPending !== 'boolean') throw new TypeError('任务设置刷新标记已损坏');
     if (job.needsReplyVerification !== undefined && typeof job.needsReplyVerification !== 'boolean') throw new TypeError('答复核验标记已损坏');
     if (job.reviewedAt !== undefined && (!Number.isFinite(job.reviewedAt) || job.reviewedAt < 0)) throw new TypeError('答复复核时间已损坏');
@@ -551,7 +552,7 @@ class Engine {
     if(contentChanged){
       if(job.strategy==='greeting')plan=config.greetingEnabled&&config.greeting?{content:config.greeting,matchName:'首次欢迎语',strategy:'greeting'}:null;
       else if(job.officialPendingFallback)plan=config.fallback?{content:config.fallback,matchName:'默认回复',strategy:'fallback'}:null;
-      else if(typeof job.sourceText==='string')plan=planReplies({...job,text:job.sourceText},{...config,greetingEnabled:false},{now:this._time(),previousAskAt:this._time(),random:()=>0})[0];
+      else if(typeof job.sourceText==='string')plan=planReplies({...job,text:job.replyMatchSourceText??job.sourceText},{...config,greetingEnabled:false},{now:this._time(),previousAskAt:this._time(),random:()=>0})[0];
       else if(job.strategy==='fallback'&&previous&&JSON.stringify(previous.replyRules)===JSON.stringify(config.replyRules))plan=config.fallback?{content:config.fallback,matchName:'默认回复',strategy:'fallback'}:null;
       if(!plan){job.status='cancelled';job.reason='rules_changed';job.updatedAt=this._time();this._state.counts.cancelled++;return;}
       job.content=plan.content;job.matchName=plan.matchName;job.strategy=plan.strategy;
@@ -730,6 +731,10 @@ class Engine {
       const history = this._state.ledger.replyHistory[buyerKey] || [];
       const plans = planReplies(event, config, { now: this._time(), previousAskAt: simulation ? undefined : this._state.ledger.lastAsk[buyerKey], lastRuleId: history.at(-1)?.replyRuleId, random: this.random });
       if (!simulation) this._state.ledger.lastAsk[buyerKey] = this._time();
+      if (!simulation && !reason) {
+        const retained = this._retainPendingKeywordReply(event, plans);
+        if (retained) { result = retained; return; }
+      }
       if (reason || !plans.length) {
         result = this._job('reply', event, { simulation, reason: reason || 'no_content' });
         return;
@@ -768,6 +773,58 @@ class Engine {
       if (!simulation) this._state.ledger.replyHistory[buyerKey] = history.slice(-100);
     });
     return result ? clone(result) : null;
+  }
+
+  // A follow-up such as "怎么操作" must not erase a keyword request still
+  // waiting for its first send. Reuse its durable task and original deadline,
+  // but verify the latest buyer message before sending. Never reuse an
+  // uncertain/previously submitted message or override a new keyword match.
+  _retainPendingKeywordReply(event, plans, { preflightJobId } = {}) {
+    const config = this._state.config;
+    if (!config.running || !config.autoReplyEnabled || event.history || event.officialPendingFallback || plans.some(plan => plan.replyRuleId)) return null;
+    const candidates = this._state.jobs.filter(job => job.type === 'reply' && !job.simulation && !job.parentJobId && job.replyRuleId
+      && job.shopId === event.shopId && job.buyerId === event.buyerId && job.messageId !== event.messageId
+      && !job.outbound && !job.sentMessageId && !job.replyAttemptHistory?.length
+      && (preflightJobId ? job.id === preflightJobId && job.status === 'sending' : job.status === 'queued' && job.attemptedAt === undefined)
+      && Number.isFinite(job.sourceSentAt) && Number.isFinite(event.sentAt) && event.sentAt >= job.sourceSentAt);
+    for (const job of candidates.reverse()) {
+      const matchSource = job.replyMatchSourceText ?? job.sourceText;
+      if (typeof matchSource !== 'string') continue;
+      const originalPlan = planReplies({ ...event, text: matchSource }, { ...config, greetingEnabled: false }, { now: this._time(), previousAskAt: this._time(), random: () => 0 })[0];
+      if (originalPlan?.replyRuleId !== job.replyRuleId || originalPlan.content !== job.content) continue;
+      const previousMessageId = job.messageId;
+      job.replyMatchSourceText = matchSource;
+      job.messageId = event.messageId;
+      job.sourceSentAt = event.sentAt;
+      job.sourceText = event.text;
+      job.needsReplyVerification = true;
+      job.updatedAt = this._time();
+      this._state.ledger.messages[JSON.stringify([event.shopId, event.messageId])] = messageLedgerEntry(event, this._time());
+      this._state.ledger.lastAsk[JSON.stringify([event.shopId, event.buyerId])] = this._time();
+      for (const other of this._state.jobs) {
+        if (other.id === job.id || other.type !== 'reply' || other.simulation || other.parentJobId || other.status !== 'queued'
+          || other.shopId !== event.shopId || other.buyerId !== event.buyerId || other.attemptedAt !== undefined
+          || other.outbound || other.sentMessageId || !['fallback', job.strategy].includes(other.strategy)
+          || other.strategy !== 'fallback' && other.replyRuleId !== job.replyRuleId) continue;
+        other.status = 'cancelled'; other.reason = 'conversation_changed'; other.updatedAt = this._time(); this._state.counts.cancelled++;
+        this._log('info', '已由保留的关键词答复接续处理追加咨询', { jobId: other.id, replacementJobId: job.id, code: 'keyword_followup_superseded' });
+      }
+      this._log('info', '买家追加咨询，保留尚未发送的关键词答复并核验最新消息', { jobId: job.id, previousMessageId, messageId: event.messageId, code: 'keyword_followup_retained' });
+      return job;
+    }
+    return null;
+  }
+
+  retargetPendingKeywordReply(jobId, input) {
+    if (input.direction !== 'incoming' || input.pending !== true || !Number.isFinite(input.sentAt)
+      || input.sentAt < this._time() - 7 * 86400000 || input.sentAt > this._time() + 60000) return null;
+    const event = { ...this._baseEvent(input), ...messageMetadata(input), direction: 'incoming',
+      messageId: textField(input.messageId, '消息 ID', { max: 512, nonempty: true }),
+      text: textField(input.text, '消息正文', { fallback: '', max: 100000 }), systemCode: input.systemCode || '' };
+    const plans = planReplies(event, { ...this._state.config, greetingEnabled: false }, { now: this._time(), previousAskAt: this._time(), random: () => 0 });
+    let retained = null;
+    this._mutate(() => { retained = this._retainPendingKeywordReply(event, plans, { preflightJobId: jobId }); });
+    return retained ? clone(retained) : null;
   }
 
   ingestRefund(input, { simulation = false } = {}) {
